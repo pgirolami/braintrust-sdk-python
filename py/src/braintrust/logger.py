@@ -1439,15 +1439,7 @@ class _HTTPBackgroundLogger:
                     f"Encountered the following errors while logging:", post_errors
                 )
 
-            attachment_errors: list[Exception] = []
-            for attachment in attachments:
-                try:
-                    result = attachment.upload()
-                    if result["upload_status"] == "error":
-                        raise RuntimeError(result.get("error_message"))
-                except Exception as e:
-                    attachment_errors.append(e)
-
+            attachment_errors = self._upload_attachments(attachments)
             if len(attachment_errors) == 1:
                 raise attachment_errors[0]
             elif len(attachment_errors) > 1:
@@ -1455,6 +1447,30 @@ class _HTTPBackgroundLogger:
                     "Encountered errors while uploading attachments",
                     attachment_errors,
                 )
+
+    def _upload_attachments(self, attachments: Sequence["BaseAttachment"]) -> list[Exception]:
+        """Upload attachments in parallel, returning any errors in the order of `attachments`."""
+
+        def upload(attachment: "BaseAttachment") -> Exception | None:
+            try:
+                result = attachment.upload()
+                if result["upload_status"] == "error":
+                    raise RuntimeError(result.get("error_message"))
+            except Exception as e:
+                return e
+            return None
+
+        promises: list[concurrent.futures.Future[Exception | None]] = []
+        try:
+            for attachment in attachments:
+                promises.append(HTTP_REQUEST_THREAD_POOL.submit(upload, attachment))
+        except RuntimeError:
+            # As in _submit_logs_requests, the thread pool may have shut down.
+            # The attachments it didn't accept are uploaded one by one below.
+            pass
+        results = [promise.result() for promise in promises]
+        results.extend(upload(attachment) for attachment in attachments[len(promises) :])
+        return [e for e in results if e is not None]
 
     def _submit_logs_requests(
         self, batches: Sequence[Sequence[LogItemWithMeta]], max_request_size_result: dict[str, Any]

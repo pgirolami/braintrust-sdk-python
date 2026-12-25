@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from collections.abc import AsyncGenerator, Callable
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import TestCase
 from unittest.mock import MagicMock, call, patch
@@ -2720,6 +2721,67 @@ def test_attachment_internal_timeout_preserves_ordinary_behavior(monkeypatch, wi
     assert attachment.upload()["upload_status"] == "done"
     assert attachment.upload()["upload_status"] == "done"
     assert requests_seen == [timeout, timeout, timeout]
+
+
+def _log_attachments(bg, *attachments):
+    for i, attachment in enumerate(attachments):
+        row = {"id": f"row-{i}", "input": attachment}
+        bg.log(LazyValue(lambda row=row: row, use_mutex=False))
+
+
+def test_flush_uploads_attachments_concurrently(monkeypatch, make_batching_logger):
+    bg, _ = make_batching_logger()
+    bg.sync_flush = True
+    attachments = [Attachment(data=b"x", filename=f"{i}.txt", content_type="text/plain") for i in range(3)]
+    # Each upload waits for the others to start: sequential uploads break the barrier.
+    all_started = threading.Barrier(len(attachments))
+    uploaded = []
+
+    def upload(attachment):
+        all_started.wait(timeout=5)
+        uploaded.append(attachment)
+        return {"upload_status": "done"}
+
+    monkeypatch.setattr(Attachment, "upload", upload)
+    with ThreadPoolExecutor(max_workers=len(attachments)) as pool:
+        monkeypatch.setattr(logger, "HTTP_REQUEST_THREAD_POOL", pool)
+        _log_attachments(bg, *attachments)
+        bg.flush()
+
+    assert {id(a) for a in uploaded} == {id(a) for a in attachments}
+
+
+@pytest.mark.parametrize("pool_is_shut_down", [False, True])
+def test_flush_uploads_every_attachment_and_reports_errors_in_order(
+    monkeypatch, make_batching_logger, pool_is_shut_down
+):
+    bg, _ = make_batching_logger()
+    bg.sync_flush = True
+    raises, fails, succeeds = (
+        Attachment(data=b"x", filename=name, content_type="text/plain") for name in ("raises", "fails", "succeeds")
+    )
+    uploaded = []
+
+    def upload(attachment):
+        uploaded.append(attachment.reference["filename"])
+        if attachment is raises:
+            raise RuntimeError("raised")
+        if attachment is fails:
+            return {"upload_status": "error", "error_message": "failed status"}
+        return {"upload_status": "done"}
+
+    monkeypatch.setattr(Attachment, "upload", upload)
+    pool = ThreadPoolExecutor(max_workers=2)
+    if pool_is_shut_down:  # As at interpreter exit, where the final flush still has to deliver.
+        pool.shutdown()
+    monkeypatch.setattr(logger, "HTTP_REQUEST_THREAD_POOL", pool)
+    _log_attachments(bg, raises, fails, succeeds)
+    with pytest.raises(exceptiongroup.ExceptionGroup) as exc_info:
+        bg.flush()
+    pool.shutdown()
+
+    assert sorted(uploaded) == ["fails", "raises", "succeeds"]
+    assert [str(e) for e in exc_info.value.exceptions] == ["raised", "failed status"]
 
 
 def test_attachment_unreadable_path_logs_warning(caplog):
